@@ -136,6 +136,7 @@ function createPushupChecker(R=RULES){
 const $=id=>document.getElementById(id), v=$('v'),c=$('c'),g=c.getContext('2d');
 const checker=createPushupChecker();
 let model=null,facing='user',stream=null,isFile=false,last=-1,voice=true,busy=false,lock=null,holdTip=0,clock=0,stat='',statAt=0,saidAt=0,wasReady=false;
+let talking=null,nextWords=null,talkAt=0;
 const HELP={front:'Turn sideways to the camera',position:'Move back so I can see your head and feet',top:'Straighten your arms to start',tracking:'Go'};
 const CDN='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest';
 const MODEL='https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
@@ -147,7 +148,19 @@ async function loadModel(){
   const make=delegate=>m.PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:MODEL,delegate},runningMode:'VIDEO',numPoses:1});
   try{model=await make('GPU')}catch(e){console.warn('GPU failed, using CPU',e);model=await make('CPU')}
 }
-function say(t){if(!voice||!window.speechSynthesis)return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.rate=1.15;speechSynthesis.speak(u)}
+function pickVoice(){
+  const all=speechSynthesis.getVoices().filter(x=>/^en[-_]US/i.test(x.lang));
+  return all.find(x=>/samantha/i.test(x.name))||all.find(x=>/ava|allison|zoe|aria|google us/i.test(x.name))||null;
+}
+function say(t){
+  if(!voice||!window.speechSynthesis)return;
+  if(talking&&Date.now()-talkAt<3500){nextWords=t;return} // finish the current words first
+  const u=new SpeechSynthesisUtterance(t),x=pickVoice();
+  if(x)u.voice=x;
+  u.lang='en-US';u.rate=0.95;u.pitch=1; // lower the rate to talk slower
+  u.onend=u.onerror=()=>{if(talking!==u)return;talking=null;const n=nextWords;nextWords=null;if(n)say(n)};
+  talking=u;talkAt=Date.now();speechSynthesis.speak(u);
+}
 function tip(t,k=''){$('tip').textContent=t;$('tip').className=k}
 function stopCam(){if(stream)stream.getTracks().forEach(t=>t.stop());stream=null}
 async function openCam(){
