@@ -37,7 +37,7 @@ button:focus-visible,.file:focus-within{outline:3px solid #fff;outline-offset:2p
   <div id="tip" role="status" hidden></div>
   <div id="start"><div>
     <h1>Only clean pushups count.</h1>
-    <ol><li>Lean your phone low, about 6 to 8 feet away.</li><li>Get side-on, so your head and feet are both in view.</li><li>Start at the top with straight arms.</li></ol>
+    <ol><li>Lean your phone low, about 6 to 8 feet away.</li><li>Turn sideways to the camera. Don't face it.</li><li>Keep your head and feet both in view.</li><li>Start at the top with straight arms.</li></ol>
     <button class="main" id="cam">Start camera</button>
     <label class="file">Check a saved video<input id="file" type="file" accept="video/*"></label>
     <p id="msg">Your video stays on this device. Stop if anything hurts.</p>
@@ -81,12 +81,17 @@ function createPushupChecker(R=RULES){
   // lm: 33 MediaPipe points (0..1), t: seconds, aspect: video width / height
   function update(lm,t,aspect=1){
     const view=(status,event=null)=>({status,event,clean:s.clean,total:s.total,elbow:s.elbow,side});
-    let side=null,p=null;
+    let side=null,p=null,front=false;
     if(lm){
+      // facing the camera: shoulders look wide compared with the torso
+      const seen=[11,12,23,24].every(i=>(lm[i].visibility??1)>0.45);
+      const wide=Math.abs(lm[11].x-lm[12].x)*aspect;
+      const torso=Math.hypot((lm[11].x+lm[12].x-lm[23].x-lm[24].x)/2*aspect,(lm[11].y+lm[12].y-lm[23].y-lm[24].y)/2);
+      front=seen&&wide>torso*0.55;
       const vis=i=>lm[i].visibility??1, L=[11,13,15,23,27], Q=[12,14,16,24,28];
       const low=a=>Math.min(...a.map(vis));
       side=low(L)>=low(Q)?L:Q;
-      if(low(side)>0.45)p=side.map(i=>({x:lm[i].x*aspect,y:lm[i].y}));
+      if(!front&&low(side)>0.45)p=side.map(i=>({x:lm[i].x*aspect,y:lm[i].y}));
     }
     if(p){
       const [sh,,wr,,an]=p, tilt=Math.atan2(Math.abs(an.y-sh.y),Math.abs(an.x-sh.x))*180/Math.PI;
@@ -94,7 +99,7 @@ function createPushupChecker(R=RULES){
     }
     if(!p){
       if(s.seen===null||t-s.seen>R.lost){s.rep=null;s.ready=false;s.elbow=null}
-      s.t=t;return view(s.ready?'tracking':'position');
+      s.t=t;return view(s.ready?'tracking':front?'front':'position');
     }
     const [sh,el,wr,hp,an]=p, dt=s.t===null?0:Math.max(0,Math.min(.2,t-s.t));
     s.t=t;s.seen=t;
@@ -130,7 +135,8 @@ function createPushupChecker(R=RULES){
 <script>
 const $=id=>document.getElementById(id), v=$('v'),c=$('c'),g=c.getContext('2d');
 const checker=createPushupChecker();
-let model=null,facing='user',stream=null,isFile=false,last=-1,voice=true,busy=false,lock=null,holdTip=0,clock=0;
+let model=null,facing='user',stream=null,isFile=false,last=-1,voice=true,busy=false,lock=null,holdTip=0,clock=0,stat='',statAt=0,saidAt=0,wasReady=false;
+const HELP={front:'Turn sideways to the camera',position:'Move back so I can see your head and feet',top:'Straighten your arms to start',tracking:'Go'};
 const CDN='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest';
 const MODEL='https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
 async function loadModel(){
@@ -150,7 +156,7 @@ async function openCam(){
   stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:facing,width:{ideal:1280},height:{ideal:720}}});
   v.removeAttribute('src');v.srcObject=stream;$('stage').classList.toggle('mirror',facing==='user');await v.play();
 }
-function newSet(){checker.reset();last=-1;holdTip=0;counts(0,0);log();tip('Get side-on, arms straight')}
+function newSet(){checker.reset();last=-1;stat='';saidAt=0;wasReady=false;holdTip=0;counts(0,0);log();tip('Turn sideways, arms straight')}
 function counts(a,b){$('clean').textContent=a;$('total').textContent='clean, '+b+' total'}
 async function begin(open){
   if(busy)return;busy=true;$('cam').disabled=true;
@@ -187,7 +193,10 @@ function loop(){
   if(r.event){
     tip(r.event.clean?'Clean rep':r.event.fault,r.event.clean?'good':'bad');say(r.event.clean?String(r.clean):r.event.fault);
     holdTip=clock+1600;log();
-  }else if(clock>holdTip)tip(r.status==='position'?'Get side-on, head and feet in view':r.status==='top'?'Straighten your arms to start':'Go');
+  }else if(clock>holdTip)tip(HELP[r.status]);
+  if(r.status!==stat){stat=r.status;statAt=clock}
+  if(stat==='tracking'){if(!wasReady){wasReady=true;say('Ready. Go.')}}
+  else if(clock-statAt>1500&&clock-saidAt>6000){saidAt=clock;wasReady=false;say(HELP[stat])}
 }
 function log(){
   const R=checker.reps;
