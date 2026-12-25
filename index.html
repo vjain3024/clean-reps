@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Clean Reps</title>
+<style>
+:root{--ink:#0d1411;--panel:#16201b;--text:#f1f5ee;--dim:#a3b1a8;--good:#b8f34a;--bad:#ff8a5c}
+*{box-sizing:border-box;margin:0}
+[hidden]{display:none!important}
+html,body{height:100%;background:var(--ink);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+#stage{position:relative;flex:1;min-height:0;background:#000;overflow:hidden}
+#stage video,#stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#stage.mirror video,#stage.mirror canvas{transform:scaleX(-1)}
+#count{position:absolute;left:16px;top:12px;text-shadow:0 2px 12px #000}
+#clean{font-size:clamp(72px,18vmin,150px);font-weight:800;line-height:.9;color:var(--good);font-variant-numeric:tabular-nums}
+#total{font-size:18px;margin-top:6px}
+#tip{position:absolute;left:12px;right:12px;bottom:12px;padding:12px 16px;border-radius:12px;background:rgba(13,20,17,.86);font-size:clamp(20px,4.5vmin,32px);font-weight:700;text-align:center}
+#tip.good{color:var(--good)}#tip.bad{color:var(--bad)}
+#start{position:absolute;inset:0;overflow:auto;background:var(--ink);padding:24px;display:flex}
+#start div{margin:auto;max-width:440px;display:grid;gap:14px}
+h1{font-size:36px;line-height:1.05}p,li{color:var(--dim);font-size:16px;line-height:1.45}ol{padding-left:20px}
+button,.file{font:inherit;font-weight:700;min-height:46px;padding:10px 16px;border:0;border-radius:10px;background:var(--panel);color:var(--text);cursor:pointer;text-align:center}
+.main{background:var(--good);color:#12200a}
+button:focus-visible,.file:focus-within{outline:3px solid #fff;outline-offset:2px}
+.file{border:1px solid #38483f}.file input{position:absolute;opacity:0;width:1px;height:1px}
+#bar{display:flex;gap:8px;padding:10px;flex-wrap:wrap;justify-content:center}
+#log{max-height:26vh;overflow:auto;padding:0 14px}#log table{width:100%;border-collapse:collapse;font-size:14px}
+#log td,#log th{text-align:left;padding:6px 4px;border-top:1px solid #26332c}
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="v" playsinline muted></video><canvas id="c"></canvas>
+  <div id="count" hidden><div id="clean">0</div><div id="total">clean, 0 total</div></div>
+  <div id="tip" role="status" hidden></div>
+  <div id="start"><div>
+    <h1>Only clean pushups count.</h1>
+    <ol><li>Lean your phone low, about 6 to 8 feet away.</li><li>Get side-on, so your head and feet are both in view.</li><li>Start at the top with straight arms.</li></ol>
+    <button class="main" id="cam">Start camera</button>
+    <label class="file">Check a saved video<input id="file" type="file" accept="video/*"></label>
+    <p id="msg">Your video stays on this device. Stop if anything hurts.</p>
+  </div></div>
+</div>
+<div id="log" hidden></div>
+<div id="bar" hidden><button id="flip">Flip camera</button><button id="voice" aria-pressed="true">Voice on</button><button id="rep">Rep details</button><button id="reset">New set</button></div>
+
+<script id="engine">
+/* Rep checker. No browser code in here, so the iPhone app can reuse it as is. */
+const RULES={
+  top:150,          // elbow angle that counts as straight arms
+  start:135,        // bending past this begins a rep
+  depth:100,        // must bend at least this far
+  sag:0.07,         // hips below the shoulder-ankle line, as a share of body length
+  pike:0.13,        // hips above that line
+  hold:0.20,        // seconds a hip fault must last
+  fast:0.6,         // seconds; quicker reps don't count
+  lost:1.0          // seconds without a clear view before the rep is dropped
+};
+function angle(a,b,c){
+  const d=Math.abs(Math.atan2(c.y-b.y,c.x-b.x)-Math.atan2(a.y-b.y,a.x-b.x))*180/Math.PI;
+  return d>180?360-d:d;
+}
+function createPushupChecker(R=RULES){
+  let s;
+  const reset=()=>{s={ready:false,rep:null,elbow:null,hip:0,t:null,seen:null,clean:0,total:0,reps:[]}};
+  reset();
+  function finish(t,locked){
+    const r=s.rep;s.rep=null;
+    const secs=t-r.t0;let fault=null;
+    if(r.min>R.depth)fault='Go lower';
+    else if(r.sag>=R.hold)fault='Hips up';
+    else if(r.pike>=R.hold)fault='Hips down';
+    else if(!locked)fault='Straighten your arms';
+    else if(secs<R.fast)fault='Slow down';
+    s.total++;if(!fault)s.clean++;
+    const out={n:s.total,clean:!fault,fault,depth:Math.round(r.min),secs:+secs.toFixed(1)};
+    s.reps.push(out);return out;
+  }
+  // lm: 33 MediaPipe points (0..1), t: seconds, aspect: video width / height
+  function update(lm,t,aspect=1){
+    const view=(status,event=null)=>({status,event,clean:s.clean,total:s.total,elbow:s.elbow,side});
+    let side=null,p=null;
+    if(lm){
+      const vis=i=>lm[i].visibility??1, L=[11,13,15,23,27], Q=[12,14,16,24,28];
+      const low=a=>Math.min(...a.map(vis));
+      side=low(L)>=low(Q)?L:Q;
+      if(low(side)>0.45)p=side.map(i=>({x:lm[i].x*aspect,y:lm[i].y}));
+    }
+    if(p){
+      const [sh,,wr,,an]=p, tilt=Math.atan2(Math.abs(an.y-sh.y),Math.abs(an.x-sh.x))*180/Math.PI;
+      if(tilt>38||wr.y<sh.y)p=null;
+    }
+    if(!p){
+      if(s.seen===null||t-s.seen>R.lost){s.rep=null;s.ready=false;s.elbow=null}
+      s.t=t;return view(s.ready?'tracking':'position');
+    }
+    const [sh,el,wr,hp,an]=p, dt=s.t===null?0:Math.max(0,Math.min(.2,t-s.t));
+    s.t=t;s.seen=t;
+    const raw=angle(sh,el,wr), k=1-Math.exp(-dt/.05);
+    s.elbow=s.elbow===null?raw:s.elbow+(raw-s.elbow)*k;
+    const f=(hp.x-sh.x)/((an.x-sh.x)||1e-6), len=Math.hypot(an.x-sh.x,an.y-sh.y);
+    const off=(hp.y-(sh.y+(an.y-sh.y)*f))/len; // image y points down, so positive means sagging
+    s.hip+=(off-s.hip)*k;
+    if(!s.ready){if(s.elbow>=R.top)s.ready=true;return view(s.ready?'tracking':'top')}
+    const e=s.elbow;
+    if(!s.rep){
+      if(e<R.start)s.rep={t0:t,min:e,peak:e,sag:0,pike:0};
+      return view('tracking');
+    }
+    const r=s.rep;
+    if(e<r.min){r.min=e;r.peak=e}
+    if(e>r.peak)r.peak=e;
+    if(s.hip>R.sag)r.sag+=dt;
+    if(s.hip<-R.pike)r.pike+=dt;
+    if(e>=R.top){
+      if(r.min>R.depth+25){s.rep=null;return view('tracking')} // a wobble, not a rep
+      return view('tracking',finish(t,true));
+    }
+    if(r.peak-r.min>30&&r.peak-e>18){ // went back down before locking out
+      const out=finish(t,false);s.rep={t0:t,min:e,peak:e,sag:0,pike:0};
+      return view('tracking',out);
+    }
+    return view('tracking');
+  }
+  return{update,reset,get reps(){return s.reps}};
+}
+</script>
+<script>
+const $=id=>document.getElementById(id), v=$('v'),c=$('c'),g=c.getContext('2d');
+const checker=createPushupChecker();
+let model=null,facing='user',stream=null,isFile=false,last=-1,voice=true,busy=false,lock=null,holdTip=0,clock=0;
+const CDN='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest';
+const MODEL='https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+async function loadModel(){
+  if(model)return;
+  $('msg').textContent='Loading the body tracker. The first time can take a minute.';
+  const m=await (window.__loadVision?window.__loadVision():import(CDN+'/vision_bundle.mjs'));
+  const files=await m.FilesetResolver.forVisionTasks(CDN+'/wasm');
+  const make=delegate=>m.PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:MODEL,delegate},runningMode:'VIDEO',numPoses:1});
+  try{model=await make('GPU')}catch(e){console.warn('GPU failed, using CPU',e);model=await make('CPU')}
+}
+function say(t){if(!voice||!window.speechSynthesis)return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.rate=1.15;speechSynthesis.speak(u)}
+function tip(t,k=''){$('tip').textContent=t;$('tip').className=k}
+function stopCam(){if(stream)stream.getTracks().forEach(t=>t.stop());stream=null}
+async function openCam(){
+  if(!navigator.mediaDevices?.getUserMedia)throw new Error('needs-https');
+  stopCam();
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:facing,width:{ideal:1280},height:{ideal:720}}});
+  v.removeAttribute('src');v.srcObject=stream;$('stage').classList.toggle('mirror',facing==='user');await v.play();
+}
+function newSet(){checker.reset();last=-1;holdTip=0;counts(0,0);log();tip('Get side-on, arms straight')}
+function counts(a,b){$('clean').textContent=a;$('total').textContent='clean, '+b+' total'}
+async function begin(open){
+  if(busy)return;busy=true;$('cam').disabled=true;
+  if(window.speechSynthesis)speechSynthesis.speak(new SpeechSynthesisUtterance(' ')); // iPhone only allows voice after a tap
+  try{
+    await loadModel();await open();newSet();
+    $('start').hidden=true;for(const i of['count','tip','bar'])$(i).hidden=false;$('flip').hidden=isFile;
+    try{lock=await navigator.wakeLock?.request('screen')}catch{}
+  }catch(e){
+    console.error(e);
+    $('msg').textContent=e.message==='needs-https'?'The camera only works on a secure page. Open the https:// address of this page.'
+      :e.name==='NotAllowedError'?'Camera access is off. Allow it in your browser settings, then try again.'
+      :e.name==='NotFoundError'?'No camera was found on this device. You can check a saved video instead.'
+      :'That did not load. Check your internet and try again. ('+(e.message||e.name||'unknown error')+')';
+  }
+  busy=false;$('cam').disabled=false;
+}
+function draw(lm,side,ok){
+  g.clearRect(0,0,c.width,c.height);if(!lm||!side)return;
+  const P=side.map(i=>[lm[i].x*c.width,lm[i].y*c.height]);
+  g.lineWidth=Math.max(4,c.width/160);g.lineCap='round';g.strokeStyle=g.fillStyle=ok?'#b8f34a':'#a3b1a8';
+  for(const a of[[0,1,2],[0,3,4]]){g.beginPath();a.forEach((i,n)=>n?g.lineTo(...P[i]):g.moveTo(...P[i]));g.stroke()}
+  for(const q of P){g.beginPath();g.arc(...q,g.lineWidth*1.4,0,7);g.fill()}
+}
+function loop(){
+  requestAnimationFrame(loop);
+  if(!model||busy||$('start').hidden===false||v.readyState<2||v.currentTime===last||!v.videoWidth)return;
+  last=v.currentTime;
+  if(c.width!==v.videoWidth||c.height!==v.videoHeight){c.width=v.videoWidth;c.height=v.videoHeight}
+  clock=Math.max(clock+1,performance.now());
+  const lm=model.detectForVideo(v,clock).landmarks[0]||null;
+  const t=isFile?v.currentTime:clock/1000, r=checker.update(lm,t,v.videoWidth/v.videoHeight);
+  draw(lm,r.side,r.status==='tracking');counts(r.clean,r.total);
+  if(r.event){
+    tip(r.event.clean?'Clean rep':r.event.fault,r.event.clean?'good':'bad');say(r.event.clean?String(r.clean):r.event.fault);
+    holdTip=clock+1600;log();
+  }else if(clock>holdTip)tip(r.status==='position'?'Get side-on, head and feet in view':r.status==='top'?'Straighten your arms to start':'Go');
+}
+function log(){
+  const R=checker.reps;
+  $('log').innerHTML=R.length?'<table><tr><th>Rep</th><th>Result</th><th>Elbow</th><th>Time</th></tr>'+[...R].reverse().map(r=>`<tr><td>${r.n}</td><td>${r.clean?'Clean':r.fault}</td><td>${r.depth}&deg;</td><td>${r.secs}s</td></tr>`).join('')+'</table>':'<p>No reps yet.</p>';
+}
+$('cam').onclick=()=>{isFile=false;begin(openCam)};
+$('file').onchange=e=>{const f=e.target.files[0];if(!f)return;isFile=true;e.target.value='';
+  begin(async()=>{stopCam();v.srcObject=null;v.src=URL.createObjectURL(f);$('stage').classList.remove('mirror');
+    await new Promise((ok,no)=>{v.onloadeddata=ok;v.onerror=()=>no(new Error('this video format is not supported'))});await v.play()})};
+v.onended=()=>{if(isFile){tip('Done: '+checker.reps.filter(r=>r.clean).length+' clean out of '+checker.reps.length);holdTip=Infinity}};
+$('flip').onclick=async()=>{facing=facing==='user'?'environment':'user';try{await openCam();newSet()}catch{tip('Could not switch camera','bad')}};
+$('voice').onclick=()=>{voice=!voice;$('voice').textContent='Voice '+(voice?'on':'off');$('voice').setAttribute('aria-pressed',voice);if(!voice)speechSynthesis?.cancel()};
+$('rep').onclick=()=>{$('log').hidden=!$('log').hidden;log()};
+$('reset').onclick=()=>{newSet();if(isFile){v.currentTime=0;v.play()}};
+document.addEventListener('visibilitychange',async()=>{if(!document.hidden&&$('start').hidden){try{lock=await navigator.wakeLock?.request('screen')}catch{}if(!isFile)v.play().catch(()=>{})}});
+loop();
+</script>
+</body>
+</html>
